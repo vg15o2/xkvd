@@ -8,7 +8,7 @@ xkcd-style stick-figure comics, auto-generated from my Letterboxd reviews.
 2. For every entry that has actual review text, it draws an original pen-and-ink SVG strip. Film and review themes guide the scene: rewatch loops, orbital detours, tangled theories, emotional baggage, and more. Your review supplies the dialogue; small illustrated asides supply a second joke.
 3. Each comic becomes a Jekyll document under `_comics/`; the SVG goes in `assets/comics/`.
 4. Jekyll builds the site (xkcd-style header with Prev / Random / Next / Latest / Archive).
-5. A daily GitHub Action re-runs the script and commits any new strips.
+5. A daily GitHub Action redraws the entire saved archive, fetches new reviews, and commits any changed or new strips. Renderer improvements apply to older comics too.
 
 ## Local development
 

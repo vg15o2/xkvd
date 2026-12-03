@@ -26,6 +26,52 @@ def render(review, **kwargs):
 
 
 class RendererTests(unittest.TestCase):
+    def test_older_films_get_relevant_subjects(self):
+        cases = [
+            ("Gladiator II", "I loved this.", "duel"),
+            ("The Karate Kid", "nostalgia and chan goes hard eh", "duel"),
+            ("Dune", "I loved the soundtrack.", "desert"),
+            ("The Odyssey", "Watched on Sunday.", "voyage"),
+            ("Home Alone", "I fickin love this", "traps"),
+            ("Home Alone 2: Lost in New York", "I love Joe Pesci.", "traps"),
+            ("Rain Man", "Absolutely loved everything. 246 toothpicks.", "numbers"),
+            ("TRON: Legacy", "Crazy soundtrack, daft punk!", "grid"),
+            ("Spider-Man: Brand New Day", "Watched on Friday.", "web"),
+            ("The Grand Budapest Hotel", "Loved the cast.", "hotel"),
+            ("Clashing Through the Snow", "bokkalo movie", "winter"),
+            ("An Unfamiliar Film", "I love the cast!", "cinema"),
+        ]
+        for film, review, expected in cases:
+            with self.subTest(film=film):
+                svg, _ = render_comic(
+                    comic_id=1,
+                    title=film,
+                    film=film,
+                    year="",
+                    rating_stars="",
+                    review_text=review,
+                )
+                root = ET.fromstring(svg)
+                self.assertEqual(
+                    root.find('.//s:g[@class="panel"]', NS).get("data-scene"), expected
+                )
+
+    def test_comparison_review_gets_its_visual_comparison(self):
+        svg, _ = render_comic(
+            comic_id=82,
+            title="A Beautiful Mind",
+            film="A Beautiful Mind",
+            year="2001",
+            rating_stars="★★",
+            review_text="if imitation game and shutter island have a baby together",
+        )
+        root = ET.fromstring(svg)
+        labels = [
+            n.text for n in root.findall('.//s:text[@class="annotation"]/s:tspan', NS)
+        ]
+        self.assertIn("The Imitation Game", labels)
+        self.assertIn("Shutter Island", labels)
+
     def test_film_subject_guides_the_art_even_with_incidental_review_keywords(self):
         svg, _ = render_comic(
             comic_id=1,

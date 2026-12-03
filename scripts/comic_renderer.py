@@ -254,13 +254,24 @@ def _rat(rng, x, y):
 
 def _scene_for(film, review):
     subject, words = (film + " " + review).casefold(), review.casefold()
+    if "imitation game" in words and "shutter island" in words:
+        return "remix"
     # Recognizable film subjects take priority over incidental words in a review.
     film_themes = [
+        ("duel", r"gladiator|karate|bāhubali"),
+        ("desert", r"dune"),
+        ("voyage", r"odyssey"),
+        ("traps", r"home alone"),
+        ("numbers", r"rain man"),
+        ("grid", r"tron"),
+        ("web", r"spider-man"),
+        ("hotel", r"grand budapest"),
+        ("winter", r"clashing through the snow"),
         ("feelings", r"the intern|fireflies|manchester"),
         ("rewatch", r"ratatouille"),
         (
             "space",
-            r"martian|interstellar|hail mary|star wars|empire strikes|dune|odyssey",
+            r"martian|interstellar|hail mary|star wars|empire strikes|avatar",
         ),
         ("time", r"tenet|50 first dates"),
         ("theory", r"beautiful mind|angry men|detectives"),
@@ -269,7 +280,7 @@ def _scene_for(film, review):
         ("magic", r"harry potter|spirited away|wonka"),
         (
             "action",
-            r"^f1$|driver|gladiator|spider-man|karate|dhurandhar|bāhubali|basterds",
+            r"^f1$|driver|dhurandhar|basterds",
         ),
         (
             "romance",
@@ -300,7 +311,10 @@ def _scene_for(film, review):
             r"la la land|whiplash|soundtrack|music|michael|yesterday|soul|unknown|coco",
         ),
         ("action", r"\bf1\b|driver|gladiator|spider-man|karate|action|stunt|fight"),
-        ("romance", r"pride|prejudice|romance|love|romantic|wuthering|bridget"),
+        (
+            "romance",
+            r"pride|prejudice|romance|romantic|rom\s?com|yearning|wuthering|bridget",
+        ),
     ]
     for name, pattern in themes:
         if re.search(pattern, subject):
@@ -312,8 +326,302 @@ def _scene_for(film, review):
     )
 
 
+STAGING = {
+    "rewatch": (55, 145, 113),
+    "journey": (45, 79, 82),
+    "space": (18, 118, 82),
+    "time": (8, 171, 82),
+    "theory": (17, 65, 82),
+    "feelings": (8, 148, 113),
+    "music": (8, 98, 82),
+    "action": (33, 167, 82),
+    "expectations": (10, 121, 82),
+    "romance": (10, 101, 82),
+    "cinema": (17, 92, 82),
+    "finance": (8, 68, 82),
+    "lab": (18, 75, 82),
+    "magic": (8, 92, 82),
+    "duel": (15, 90, 82),
+    "desert": (10, 78, 82),
+    "voyage": (5, 107, 65),
+    "traps": (10, 91, 65),
+    "numbers": (15, 74, 82),
+    "grid": (15, 155, 88),
+    "web": (0, 170, 82),
+    "hotel": (0, 76, 82),
+    "winter": (10, 84, 82),
+    "remix": (15, 58, 82),
+}
+
+
+def _film_scene(rng, name, stage, hair, second):
+    """Subject-specific visual jokes for older films in the archive."""
+    line = lambda *a: _line(rng, *a)
+    poly = lambda points, **kw: _poly(rng, points, **kw)
+    circle = lambda *a, **kw: _circle(rng, *a, **kw)
+    person = lambda x, **kw: _person(rng, x, hair=hair, **kw)
+    out = []
+    if name == "duel":
+        out = [
+            person(90, pose="talk"),
+            _person(rng, 244, pose="talk", hair=second, facing=-1),
+            line(120, 99, 187, 55),
+            line(214, 99, 158, 54),
+            line(119, 93, 128, 108),
+            line(207, 108, 220, 93),
+            _path("M158,48 l6,-10 M175,48 l5,-8 M169,40 v-9", stroke=1),
+            line(30, 189, 310, 189, 0.9),
+            _label(174, 213, "peer review, but louder."),
+        ]
+        for x in [38, 59, 286, 307]:
+            out.append(_path(f"M{x},167 v-18 q7,-7 14,0 v18", stroke=0.8))
+    elif name == "desert":
+        out = [
+            _path("M13,180 Q74,140 158,171 Q240,122 328,177", stroke=1.1),
+            _path("M17,195 Q105,167 183,195 Q258,180 326,195", stroke=0.8),
+            person(78, pose="think" if not stage else "reach"),
+            _path(
+                "M215,168 C180,150 187,102 217,90 C247,75 283,101 282,136 L273,166",
+                PAPER,
+                1.5,
+            ),
+            _path(
+                "M217,90 C187,105 197,151 223,155 C250,160 269,129 253,106 C244,93 228,91 217,90 Z",
+                PAPER,
+                1.3,
+            ),
+            _path(
+                "M218,101 C204,111 205,135 222,142 C240,146 251,127 243,115 C236,105 225,101 218,101 Z",
+                INK,
+                1,
+            ),
+            _arrow(rng, [(299, 92), (285, 106), (268, 116)], True),
+            _label(265, 70, "public transport"),
+            _label(89, 211, "walk without rhythm."),
+        ]
+        for x in range(130, 185, 13):
+            out.append(_path(f"M{x},180 l4,2", stroke=1.1))
+        for x, y in [
+            (213, 101),
+            (201, 115),
+            (206, 137),
+            (223, 150),
+            (247, 137),
+            (254, 117),
+        ]:
+            out.append(line(x, y, 227 + (x - 227) * 0.77, 123 + (y - 123) * 0.77, 0.9))
+    elif name == "voyage":
+        out = [
+            person(107, floor=164, pose="think"),
+            _path("M48,156 Q164,164 296,146 L275,179 Q163,199 69,178 Z", PAPER, 1.5),
+            line(185, 43, 185, 162),
+            _path("M191,49 Q250,79 264,127 Q223,115 191,130 Z", PAPER, 1.2),
+            _path("M185,48 L150,132 L180,130", stroke=1),
+            _arrow(
+                rng,
+                [
+                    (25, 134),
+                    (22, 83),
+                    (48, 58),
+                    (70, 81),
+                    (60, 108),
+                    (38, 100),
+                    (47, 80),
+                ],
+                True,
+            ),
+            _label(77, 37, "one quick trip"),
+            _label(218, 214, "estimated arrival: eventually."),
+        ]
+        for x in [20, 71, 122, 173, 224, 275]:
+            out.append(_path(f"M{x},196 q12,-7 25,0 q12,7 25,0", stroke=0.8))
+    elif name == "traps":
+        out = [
+            _path("M224,187 V51 H308 V187 M231,187 V58 H300 V187", stroke=1.2),
+            circle(290, 123, 2, fill=INK),
+            person(91, floor=164, pose="think" if not stage else "talk"),
+            line(35, 188, 316, 188, 0.9),
+            line(197, 38, 197, 105),
+            poly(
+                [(186, 106), (207, 106), (204, 129), (189, 129)], close=True, fill=PAPER
+            ),
+            _path("M186,108 q10,-10 21,0", stroke=0.9),
+            _arrow(rng, [(190, 143), (170, 167), (146, 177)], True),
+            _label(188, 30, "home security"),
+            _label(200, 212, "installation was the fun part."),
+        ]
+        for x, y in [(134, 180), (150, 182), (171, 181)]:
+            circle_svg = circle(x, y, 3, stroke=1)
+            out.append(circle_svg)
+        out += [
+            poly(
+                [(50, 166), (111, 166), (111, 174), (50, 174)], close=True, fill=PAPER
+            ),
+            line(62, 174, 62, 188),
+            line(100, 174, 100, 188),
+        ]
+    elif name == "numbers":
+        out = [
+            person(74, pose="think"),
+            _person(rng, 290, pose="shrug", hair=second, facing=-1),
+            _path("M118,136 L247,136 L265,165 L106,165 Z", PAPER, 1.2),
+            line(114, 165, 111, 192),
+            line(255, 165, 258, 192),
+            _label(186, 91, "246."),
+            _label(187, 213, "the arithmetic checks out."),
+        ]
+        for i in range(46):
+            x, y = 129 + (i % 10) * 11 + rng.uniform(-3, 3), 143 + (i // 10) * 3
+            out.append(line(x, y, x + rng.uniform(-5, 5), y + 5, 0.65))
+    elif name == "grid":
+        out = [
+            person(155, floor=157, pose="sit"),
+            circle(115, 174, 21, stroke=2),
+            circle(229, 174, 21, stroke=2),
+            poly(
+                [(114, 170), (137, 143), (174, 143), (194, 166), (229, 170)], stroke=2
+            ),
+            _path("M92,172 H20 M92,178 H20 M192,165 l8,-15 l10,1", stroke=1.2),
+            _label(170, 45, "a very expensive screensaver"),
+            _label(259, 209, "no brakes. great music."),
+        ]
+        if stage:
+            bike = "".join(out[:5])
+            out[:5] = [f'<g transform="translate({12 * min(stage, 2)} 0)">{bike}</g>']
+        for y in [192, 198]:
+            out.append(line(12, y, 327, y, 0.6))
+        for x in [22, 79, 136, 193, 250, 307]:
+            out.append(line(170, 184, x, 198, 0.55))
+    elif name == "web":
+        out = [
+            poly(
+                [(14, 215), (14, 158), (61, 158), (61, 215)],
+                close=True,
+                fill=PAPER,
+                stroke=1,
+            ),
+            poly(
+                [(118, 215), (118, 188), (216, 188), (216, 215)],
+                close=True,
+                fill=PAPER,
+                stroke=1,
+            ),
+            poly(
+                [(267, 215), (267, 126), (325, 126), (325, 215)],
+                close=True,
+                fill=PAPER,
+                stroke=1,
+            ),
+            person(170, floor=188, pose="reach"),
+            line(199, 79, 296, 18, 0.8),
+            _label(99, 33, "commuting, improved."),
+        ]
+        for x in [277, 296, 315]:
+            out.append(line(296, 18, x, 83, 0.65))
+        out += [_path("M285,54 Q295,46 305,54 M279,73 Q296,63 314,73", stroke=0.65)]
+        for x in [24, 43, 277, 300]:
+            for y in [170, 191]:
+                out.append(
+                    poly(
+                        [(x, y), (x + 9, y), (x + 9, y + 10), (x, y + 10)],
+                        close=True,
+                        stroke=0.6,
+                    )
+                )
+    elif name == "hotel":
+        out = [
+            poly(
+                [(135, 179), (135, 74), (306, 74), (306, 179)], close=True, stroke=1.1
+            ),
+            _path("M126,74 L153,46 H288 L315,74 Z", PAPER, 1.1),
+            _label(222, 38, "GRAND BUDAPEST"),
+            _path("M204,179 V143 Q221,119 238,143 V179", stroke=1),
+            person(76, pose="talk" if not stage else "shrug"),
+            _path("M60,68 h31 l-4,-9 H66 Z", PAPER, 1),
+            line(25, 190, 323, 190, 0.8),
+            _label(227, 212, "aspect ratio negotiable."),
+        ]
+        for x in [151, 184, 246, 279]:
+            for y in [87, 113, 146]:
+                out.append(
+                    poly(
+                        [(x, y), (x + 13, y), (x + 13, y + 16), (x, y + 16)],
+                        close=True,
+                        stroke=0.8,
+                    )
+                )
+        for x, y in [(99, 164), (114, 173)]:
+            out += [
+                poly(
+                    [(x, y), (x + 21, y), (x + 21, y + 17), (x, y + 17)],
+                    close=True,
+                    fill=PAPER,
+                    stroke=1,
+                ),
+                _path(f"M{x + 6},{y} v-5 h9 v5", stroke=1),
+            ]
+    elif name == "winter":
+        out = [
+            person(84, pose="shrug"),
+            circle(230, 163, 28, fill=PAPER),
+            circle(230, 122, 18, fill=PAPER),
+            _path("M204,106 h51 M213,106 V85 H246 V106", PAPER, 1),
+            circle(224, 119, 1.2, fill=INK),
+            circle(236, 119, 1.2, fill=INK),
+            poly(
+                [(231, 125), (250, 128), (231, 131)], close=True, fill=PAPER, stroke=0.9
+            ),
+            line(206, 147, 188, 136),
+            line(254, 146, 271, 132),
+            poly(
+                [(259, 86), (300, 86), (300, 117), (259, 117)],
+                close=True,
+                fill=PAPER,
+                stroke=1,
+            ),
+            _label(280, 107, "½", size=20),
+            line(280, 117, 272, 137, 1),
+            _path("M17,193 Q66,182 119,193 T221,193 T326,193", stroke=0.8),
+            _label(226, 213, "a cold review."),
+        ]
+        for x, y in [(40, 49), (146, 66), (181, 104), (310, 155), (287, 40)]:
+            out += [line(x - 3, y, x + 3, y, 0.7), line(x, y - 3, x, y + 3, 0.7)]
+    elif name == "remix":
+        out = [
+            person(58, pose="shrug"),
+            poly([(109, 42), (216, 42), (216, 81), (109, 81)], close=True, stroke=1),
+            poly([(230, 42), (331, 42), (331, 81), (230, 81)], close=True, stroke=1),
+            _label(162, 66, "The Imitation Game", size=12),
+            _label(280, 66, "Shutter Island", size=12),
+            _arrow(rng, [(162, 84), (214, 114)]),
+            _arrow(rng, [(280, 84), (245, 114)]),
+            circle(235, 125, 8, fill=PAPER),
+            _path("M209,139 Q218,112 229,138", PAPER, 1),
+            _path("M202,138 H267 L258,164 H216 Z", PAPER, 1.3),
+            line(202, 138, 191, 125),
+            circle(220, 173, 6),
+            circle(254, 173, 6),
+            _label(237, 205, "results may vary."),
+            line(27, 188, 98, 188, 0.8),
+        ]
+    return "".join(out)
+
+
 def _scene(rng, name, stage, hair, second, film):
     """A 340 × 216 stage. Props and gestures develop between panels."""
+    if name in {
+        "duel",
+        "desert",
+        "voyage",
+        "traps",
+        "numbers",
+        "grid",
+        "web",
+        "hotel",
+        "winter",
+        "remix",
+    }:
+        return _film_scene(rng, name, stage, hair, second)
     out = []
     line = lambda *args: _line(rng, *args)
     poly = lambda pts, **kw: _poly(rng, pts, **kw)
@@ -702,22 +1010,7 @@ def render_comic(
     for row in range(0, len(beats), columns):
         row_beats = beats[row : row + columns]
         lines = [_wrap(beat, panel_w - 48) for beat in row_beats]
-        crop_top = {
-            "rewatch": 55,
-            "journey": 45,
-            "space": 18,
-            "time": 8,
-            "theory": 17,
-            "feelings": 8,
-            "music": 8,
-            "action": 33,
-            "expectations": 10,
-            "romance": 10,
-            "cinema": 17,
-            "finance": 8,
-            "lab": 18,
-            "magic": 8,
-        }[scene]
+        crop_top, speaker_x, head_y = STAGING[scene]
         speech_h = max(len(part) for part in lines) * 24 + 22
         panel_h = speech_h + (216 - crop_top) * art_scale + 24
         for col, part in enumerate(lines):
@@ -740,25 +1033,8 @@ def render_comic(
                 y + speech_h - crop_top * art_scale,
             )
             art = _scene(rng, scene, index, *cast, film)
-            speaker_x = {
-                "rewatch": 145,
-                "space": 118,
-                "time": 171,
-                "theory": 65,
-                "journey": 79,
-                "feelings": 148,
-                "music": 98,
-                "action": 167,
-                "expectations": 121,
-                "romance": 101,
-                "cinema": 92,
-                "finance": 68,
-                "lab": 75,
-                "magic": 92,
-            }[scene]
             if scene == "rewatch" and "ratatouille" in film.casefold():
                 speaker_x = 207
-            head_y = 113 if scene in ("rewatch", "feelings") else 82
             pointer_x, pointer_y = (
                 art_x + speaker_x * art_scale,
                 art_y + (head_y - 22) * art_scale,
@@ -775,7 +1051,7 @@ def render_comic(
     font_data, _ = _font()
     source = html.escape(
         json.dumps(
-            {"review_text": review_text, "renderer_version": 2}, ensure_ascii=False
+            {"review_text": review_text, "renderer_version": 3}, ensure_ascii=False
         )
     )
     description = html.escape(review_text).replace("\r", "&#13;").replace("\n", "&#10;")
