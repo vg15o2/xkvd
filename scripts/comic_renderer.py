@@ -1,608 +1,987 @@
-"""SVG comic renderer in the spirit of xkcd.
+"""Original, film-aware pen-and-ink strips. Rendering needs only the stdlib."""
 
-Multi-character scenes, props, hand-drawn wobble, dialogue split between speakers.
-Pure stdlib — no external deps.
-"""
 from __future__ import annotations
 
+import base64
 import html
+import itertools
+import json
 import math
 import random
 import re
-import textwrap
-from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Tuple
+from functools import lru_cache
+from pathlib import Path
 
-# ---------- Layout constants ----------
-
-PANEL_W = 380
-PANEL_H = 340
-GUTTER = 14
-PADDING = 16
-HEADER_H = 30
-STROKE = 2.0
-THIN = 1.4
-BG = "#e3d3a2"  # sandy paper, must match assets/css/xkcd.css body background
-
-# ---------- Wobble (hand-drawn feel) ----------
-
-def _wobble_path(rng: random.Random, points: List[Tuple[float, float]], tightness: float = 1.6) -> str:
-    """Cubic bezier path through points with subtle perturbation."""
-    if not points:
-        return ""
-    out = [f"M {points[0][0]:.2f} {points[0][1]:.2f}"]
-    for i in range(1, len(points)):
-        x1, y1 = points[i - 1]
-        x2, y2 = points[i]
-        dx, dy = x2 - x1, y2 - y1
-        length = math.hypot(dx, dy) or 1.0
-        nx, ny = -dy / length, dx / length
-        t1 = rng.uniform(-tightness, tightness)
-        t2 = rng.uniform(-tightness, tightness)
-        cx1 = x1 + dx / 3 + nx * t1
-        cy1 = y1 + dy / 3 + ny * t1
-        cx2 = x1 + 2 * dx / 3 + nx * t2
-        cy2 = y1 + 2 * dy / 3 + ny * t2
-        out.append(f"C {cx1:.2f} {cy1:.2f}, {cx2:.2f} {cy2:.2f}, {x2:.2f} {y2:.2f}")
-    return " ".join(out)
+PAPER = "#fffdf7"
+INK = "#24221f"
+FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
 
 
-def _line(rng: random.Random, x1: float, y1: float, x2: float, y2: float, stroke: float = STROKE) -> str:
-    d = _wobble_path(rng, [(x1, y1), (x2, y2)], tightness=1.0)
-    return f'<path d="{d}" fill="none" stroke="black" stroke-width="{stroke}" stroke-linecap="round"/>'
+@lru_cache(maxsize=1)
+def _font():
+    data = base64.b64encode((FONT_DIR / "patrick-hand.woff2").read_bytes()).decode(
+        "ascii"
+    )
+    widths = json.loads(
+        (FONT_DIR / "patrick-hand-widths.json").read_text(encoding="utf-8")
+    )
+    return data, widths
 
 
-def _polyline(rng: random.Random, pts: List[Tuple[float, float]], stroke: float = STROKE, close: bool = False, fill: str = "none") -> str:
-    if close:
-        pts = pts + [pts[0]]
-    d = _wobble_path(rng, pts, tightness=0.8)
-    return f'<path d="{d}" fill="{fill}" stroke="black" stroke-width="{stroke}" stroke-linecap="round" stroke-linejoin="round"/>'
+def _measure(text, size=19):
+    return sum(_font()[1].get(c, 0.65) for c in text) * size
 
 
-def _wobbly_circle(rng: random.Random, cx: float, cy: float, r: float, stroke: float = STROKE, fill: str = "none") -> str:
-    pts = []
-    n = 16
-    for i in range(n):
-        a = 2 * math.pi * i / n
-        wob = rng.uniform(-0.6, 0.6)
-        pts.append((cx + (r + wob) * math.cos(a), cy + (r + wob) * math.sin(a)))
-    d = _wobble_path(rng, pts + [pts[0]], tightness=0.4)
-    return f'<path d="{d}" fill="{fill}" stroke="black" stroke-width="{stroke}" stroke-linecap="round"/>'
-
-
-# ---------- Characters ----------
-
-@dataclass
-class Character:
-    kind: str          # cueball | megan | hairbun | beret | hatguy
-    cx: float          # head center x
-    base_y: float      # ground y where feet stand
-    pose: str = "standing"  # standing | sitting | pointing_left | pointing_right | arms_up | shrug | thinking
-    facing: int = 1    # 1 = right, -1 = left
-
-    @property
-    def head_r(self) -> float:
-        return 12.0
-
-    @property
-    def head_cy(self) -> float:
-        # head center y; sitting characters sit lower (head closer to base_y)
-        if self.pose == "sitting":
-            return self.base_y - 60
-        return self.base_y - 92
-
-    @property
-    def mouth_xy(self) -> Tuple[float, float]:
-        # rough mouth point on the head — bubble tail aims here
-        return (self.cx + self.facing * (self.head_r - 4), self.head_cy + 4)
-
-    def draw(self, rng: random.Random) -> str:
-        out = []
-        # body geometry
-        head_r = self.head_r
-        hcy = self.head_cy
-        body_top = hcy + head_r
-        if self.pose == "sitting":
-            body_bot = body_top + 28
+def _wrap(text, width, size=19):
+    """Wrap using the embedded font's advance widths; never truncate."""
+    lines, line = [], ""
+    for word in text.split():
+        candidate = (line + " " + word).strip()
+        if line and _measure(candidate, size) > width:
+            lines.append(line)
+            line = word
         else:
-            body_bot = body_top + 42
-        # head
-        out.append(_wobbly_circle(rng, self.cx, hcy, head_r))
-        # hair / hat
-        out.extend(self._draw_hair(rng))
-        # body
-        out.append(_line(rng, self.cx, body_top, self.cx, body_bot))
-        # arms + legs depending on pose
-        out.extend(self._draw_limbs(rng, body_top, body_bot))
-        return "\n    ".join(out)
-
-    def _draw_hair(self, rng: random.Random) -> List[str]:
-        cx, cy, r = self.cx, self.head_cy, self.head_r
-        if self.kind == "cueball":
-            return []
-        if self.kind == "megan":
-            # long straight hair down past shoulders
-            return [
-                _line(rng, cx - r, cy - 2, cx - r - 2, cy + r + 18),
-                _line(rng, cx - r + 2, cy - 4, cx - r, cy + r + 22),
-                _line(rng, cx + r, cy - 2, cx + r + 2, cy + r + 18),
-                _line(rng, cx - 4, cy - r, cx - 8, cy - r - 2, stroke=THIN),
-                _line(rng, cx + 4, cy - r, cx + 8, cy - r - 2, stroke=THIN),
-            ]
-        if self.kind == "hairbun":
-            return [
-                _wobbly_circle(rng, cx, cy - r - 6, 6),
-                _line(rng, cx - r + 1, cy + 1, cx - r - 1, cy + r),
-                _line(rng, cx + r - 1, cy + 1, cx + r + 1, cy + r),
-            ]
-        if self.kind == "beret":
-            return [
-                _polyline(rng, [(cx - r - 2, cy - r + 2), (cx + r + 2, cy - r + 2),
-                                (cx + r - 2, cy - r - 6), (cx - r + 2, cy - r - 6)], close=True, fill="black"),
-                _wobbly_circle(rng, cx + r - 2, cy - r - 6, 2, fill="black"),
-            ]
-        if self.kind == "hatguy":
-            # black trilby
-            return [
-                _polyline(rng, [(cx - r - 4, cy - r + 2), (cx + r + 4, cy - r + 2),
-                                (cx + r, cy - r - 8), (cx - r, cy - r - 8)], close=True, fill="black"),
-                _line(rng, cx - r - 6, cy - r + 2, cx + r + 6, cy - r + 2, stroke=STROKE),
-            ]
-        return []
-
-    def _draw_limbs(self, rng: random.Random, body_top: float, body_bot: float) -> List[str]:
-        cx = self.cx
-        f = self.facing
-        out: List[str] = []
-        if self.pose == "standing":
-            # arms hanging
-            out += [
-                _line(rng, cx, body_top + 8, cx - 16, body_top + 28),
-                _line(rng, cx, body_top + 8, cx + 16, body_top + 28),
-                _line(rng, cx, body_bot, cx - 12, body_bot + 26),
-                _line(rng, cx, body_bot, cx + 12, body_bot + 26),
-            ]
-        elif self.pose == "pointing_right":
-            out += [
-                _line(rng, cx, body_top + 10, cx + 28, body_top + 6),
-                _line(rng, cx, body_top + 10, cx - 16, body_top + 28),
-                _line(rng, cx, body_bot, cx - 12, body_bot + 26),
-                _line(rng, cx, body_bot, cx + 12, body_bot + 26),
-            ]
-        elif self.pose == "pointing_left":
-            out += [
-                _line(rng, cx, body_top + 10, cx - 28, body_top + 6),
-                _line(rng, cx, body_top + 10, cx + 16, body_top + 28),
-                _line(rng, cx, body_bot, cx - 12, body_bot + 26),
-                _line(rng, cx, body_bot, cx + 12, body_bot + 26),
-            ]
-        elif self.pose == "arms_up":
-            out += [
-                _line(rng, cx, body_top + 6, cx - 22, body_top - 22),
-                _line(rng, cx, body_top + 6, cx + 22, body_top - 22),
-                _line(rng, cx, body_bot, cx - 12, body_bot + 26),
-                _line(rng, cx, body_bot, cx + 12, body_bot + 26),
-            ]
-        elif self.pose == "shrug":
-            out += [
-                _line(rng, cx, body_top + 8, cx - 22, body_top - 4),
-                _line(rng, cx - 22, body_top - 4, cx - 26, body_top + 14),
-                _line(rng, cx, body_top + 8, cx + 22, body_top - 4),
-                _line(rng, cx + 22, body_top - 4, cx + 26, body_top + 14),
-                _line(rng, cx, body_bot, cx - 12, body_bot + 26),
-                _line(rng, cx, body_bot, cx + 12, body_bot + 26),
-            ]
-        elif self.pose == "thinking":
-            # one hand to chin
-            out += [
-                _line(rng, cx, body_top + 10, cx + f * 14, body_top - 4),
-                _line(rng, cx + f * 14, body_top - 4, cx + f * 6, self.head_cy + 6),
-                _line(rng, cx, body_top + 10, cx - f * 16, body_top + 28),
-                _line(rng, cx, body_bot, cx - 12, body_bot + 26),
-                _line(rng, cx, body_bot, cx + 12, body_bot + 26),
-            ]
-        elif self.pose == "sitting":
-            # legs out front, hands resting
-            out += [
-                _line(rng, cx, body_top + 14, cx - 16, body_top + 26),
-                _line(rng, cx, body_top + 14, cx + 16, body_top + 26),
-                _line(rng, cx, body_bot, cx + 24, body_bot),
-                _line(rng, cx + 24, body_bot, cx + 26, body_bot + 18),
-                _line(rng, cx, body_bot, cx - 8, body_bot + 18),
-            ]
-        else:
-            out += [
-                _line(rng, cx, body_top + 8, cx - 16, body_top + 28),
-                _line(rng, cx, body_top + 8, cx + 16, body_top + 28),
-            ]
-        return out
+            line = candidate
+    if line:
+        lines.append(line)
+    return lines or [""]
 
 
-# ---------- Props ----------
-
-def prop_floor(rng: random.Random, x: float, y: float, w: float) -> str:
-    return _line(rng, x, y, x + w, y, stroke=THIN)
-
-
-def prop_tv(rng: random.Random, x: float, y: float, w: float = 80, h: float = 56) -> str:
-    out = [
-        # bezel
-        _polyline(rng, [(x, y), (x + w, y), (x + w, y + h), (x, y + h)], close=True),
-        # screen inset
-        _polyline(rng, [(x + 6, y + 6), (x + w - 6, y + 6), (x + w - 6, y + h - 6), (x + 6, y + h - 6)], close=True),
-        # stand
-        _line(rng, x + w / 2 - 14, y + h, x + w / 2 + 14, y + h, stroke=THIN),
-        _line(rng, x + w / 2, y + h, x + w / 2, y + h + 8, stroke=THIN),
-        _line(rng, x + w / 2 - 14, y + h + 10, x + w / 2 + 14, y + h + 10, stroke=THIN),
-        # squiggle "showing something"
-        _polyline(rng, [(x + 12, y + h - 14), (x + 22, y + 16), (x + 36, y + h - 12),
-                        (x + 50, y + 18), (x + w - 14, y + h - 16)]),
-    ]
-    return "\n    ".join(out)
-
-
-def prop_couch(rng: random.Random, x: float, y: float, w: float = 140, h: float = 36) -> str:
-    # y is the seat top
-    out = [
-        # back rest
-        _polyline(rng, [(x - 6, y - 30), (x + w + 6, y - 30), (x + w + 6, y), (x - 6, y)], close=True),
-        # seat front
-        _polyline(rng, [(x - 6, y), (x + w + 6, y), (x + w + 6, y + h), (x - 6, y + h)], close=True),
-        # arms
-        _polyline(rng, [(x - 14, y - 18), (x - 6, y - 18), (x - 6, y + h), (x - 14, y + h)], close=True),
-        _polyline(rng, [(x + w + 6, y - 18), (x + w + 14, y - 18), (x + w + 14, y + h), (x + w + 6, y + h)], close=True),
-        # cushion divider
-        _line(rng, x + w / 2, y, x + w / 2, y + h, stroke=THIN),
-    ]
-    return "\n    ".join(out)
-
-
-def prop_cinema_seats(rng: random.Random, x: float, y: float, w: float) -> str:
-    # silhouette of seat backs in the foreground, two seats
-    sw = (w - 20) / 2
-    out = []
-    for i in range(2):
-        sx = x + 10 + i * (sw + 10)
-        out.append(_polyline(rng, [
-            (sx, y), (sx + sw, y),
-            (sx + sw - 4, y - 30), (sx + sw - 12, y - 50),
-            (sx + 12, y - 50), (sx + 4, y - 30),
-        ], close=True, fill="#222"))
-    return "\n    ".join(out)
-
-
-def prop_screen(rng: random.Random, x: float, y: float, w: float, h: float) -> str:
-    out = [
-        _polyline(rng, [(x, y), (x + w, y), (x + w, y + h), (x, y + h)], close=True, fill="#111"),
-        # subtle internal frame
-        _polyline(rng, [(x + 4, y + 4), (x + w - 4, y + 4), (x + w - 4, y + h - 4), (x + 4, y + h - 4)], close=True),
-    ]
-    return "\n    ".join(out)
-
-
-def prop_popcorn(rng: random.Random, x: float, y: float) -> str:
-    w, h = 24, 32
-    out = [
-        # bucket
-        _polyline(rng, [(x, y), (x + w, y), (x + w - 2, y + h), (x + 2, y + h)], close=True),
-        # red stripes
-        _line(rng, x + 6, y + 2, x + 6, y + h - 2, stroke=THIN),
-        _line(rng, x + 12, y + 2, x + 12, y + h - 2, stroke=THIN),
-        _line(rng, x + 18, y + 2, x + 18, y + h - 2, stroke=THIN),
-        # popcorn pieces above
-        _wobbly_circle(rng, x + 6, y - 2, 3),
-        _wobbly_circle(rng, x + 13, y - 6, 4),
-        _wobbly_circle(rng, x + 20, y - 1, 3),
-    ]
-    return "\n    ".join(out)
-
-
-def prop_star(rng: random.Random, cx: float, cy: float, r: float = 14) -> str:
-    pts: List[Tuple[float, float]] = []
-    for i in range(10):
-        angle = -math.pi / 2 + i * math.pi / 5
-        rad = r if i % 2 == 0 else r * 0.45
-        pts.append((cx + rad * math.cos(angle), cy + rad * math.sin(angle)))
-    return _polyline(rng, pts, close=True)
-
-
-def prop_clapper(rng: random.Random, x: float, y: float) -> str:
-    w, h = 60, 44
-    out = [
-        # body
-        _polyline(rng, [(x, y + 12), (x + w, y + 12), (x + w, y + h), (x, y + h)], close=True),
-        # top stick
-        _polyline(rng, [(x, y), (x + w, y), (x + w, y + 12), (x, y + 12)], close=True, fill=BG),
-        # diagonal stripes on top stick
-        _polyline(rng, [(x + 4, y + 12), (x + 16, y), (x + 24, y), (x + 12, y + 12)], close=True, fill="black"),
-        _polyline(rng, [(x + 28, y + 12), (x + 40, y), (x + 48, y), (x + 36, y + 12)], close=True, fill="black"),
-    ]
-    return "\n    ".join(out)
-
-
-def prop_thought_bubble(rng: random.Random, x: float, y: float, w: float, lines: List[str], char_head: Tuple[float, float]) -> str:
-    """Cloud-shaped bubble + small puffs leading to character head."""
-    line_h = 16
-    h = max(line_h * len(lines), line_h) + 22
-    cx = x + w / 2
-    cy = y + h / 2
-    bumps: List[Tuple[float, float]] = []
-    n = 14
-    for i in range(n):
-        a = 2 * math.pi * i / n
-        rx = (w / 2 + 4) + (4 if i % 2 == 0 else -2)
-        ry = (h / 2 + 4) + (4 if i % 2 == 0 else -2)
-        bumps.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
-    cloud = _polyline(rng, bumps, close=True, fill=BG)
-    # trail of small circles down to head
-    hx, hy = char_head
-    trail = []
-    for i, t in enumerate([0.55, 0.75, 0.9]):
-        tx = cx + (hx - cx) * t
-        ty = (y + h) + ((hy - (y + h)) * t * 0.8)
-        trail.append(_wobbly_circle(rng, tx, ty, 4 - i, fill=BG))
-    text = _bubble_text(x + 8, y + 18, w - 16, lines)
-    return cloud + "\n    " + "\n    ".join(trail) + "\n    " + text
-
-
-# ---------- Speech bubble ----------
-
-def _bubble_text(x: float, y: float, w: float, lines: List[str]) -> str:
-    line_h = 16
-    cx = x + w / 2
-    tspans = "".join(
-        f'<tspan x="{cx:.1f}" dy="{0 if i == 0 else line_h}">{html.escape(line)}</tspan>'
+def _text(x, y, lines, size=19, anchor="start", css="", line_height=None):
+    spans = "".join(
+        f'<tspan x="{x:.1f}" dy="{0 if i == 0 else line_height or size * 1.22:.1f}">{html.escape(line)}</tspan>'
         for i, line in enumerate(lines)
     )
-    return (
-        f'<text x="{cx:.1f}" y="{y:.1f}" text-anchor="middle" '
-        f'font-family="Comic Neue, Comic Sans MS, cursive" font-size="13" fill="black">'
-        f'{tspans}</text>'
+    return f'<text class="{css}" x="{x:.1f}" y="{y:.1f}" font-size="{size}" text-anchor="{anchor}">{spans}</text>'
+
+
+def _path(d, fill="none", stroke=1.8, extra=""):
+    return f'<path d="{d}" fill="{fill}" stroke-width="{stroke}" {extra}/>'
+
+
+def _line(rng, x1, y1, x2, y2, stroke=1.8):
+    dx, dy = x2 - x1, y2 - y1
+    length = math.hypot(dx, dy) or 1
+    wobble = rng.uniform(-0.8, 0.8)
+    return _path(
+        f"M{x1:.2f},{y1:.2f} Q{(x1 + x2) / 2 - dy / length * wobble:.2f},{(y1 + y2) / 2 + dx / length * wobble:.2f} {x2:.2f},{y2:.2f}",
+        stroke=stroke,
     )
 
 
-def speech_bubble(rng: random.Random, x: float, y: float, w: float, lines: List[str], tail_to: Tuple[float, float]) -> str:
-    line_h = 16
-    h = max(line_h * len(lines), line_h) + 22
-    # rounded rectangle as wobbly polyline
-    rx = 10
-    pts = [
-        (x + rx, y), (x + w - rx, y),
-        (x + w, y + rx), (x + w, y + h - rx),
-        (x + w - rx, y + h), (x + rx, y + h),
-        (x, y + h - rx), (x, y + rx),
-    ]
-    rect = _polyline(rng, pts, close=True, fill=BG)
+def _poly(rng, points, fill="none", close=False, stroke=1.8):
+    if close:
+        points = points + [points[0]]
+    d = f"M{points[0][0]:.2f},{points[0][1]:.2f}"
+    for (x1, y1), (x2, y2) in itertools.pairwise(points):
+        jitter = rng.uniform(-0.5, 0.5)
+        d += f" Q{(x1 + x2) / 2 + jitter:.2f},{(y1 + y2) / 2 - jitter:.2f} {x2:.2f},{y2:.2f}"
+    return _path(d + (" Z" if close else ""), fill, stroke)
 
-    # tail: from bubble edge nearest the target, to target point
-    tx, ty = tail_to
-    bx = max(x + 12, min(x + w - 12, tx))
-    by = y + h
-    if ty < y:  # target above bubble (rare)
-        by = y
-    seam_y = by
-    tail = _polyline(rng, [(bx - 7, by), (tx, ty), (bx + 7, by)], close=False, fill=BG)
-    # cover the seam where tail meets bubble
-    seam_cover = (
-        f'<line x1="{bx - 6}" y1="{seam_y}" x2="{bx + 6}" y2="{seam_y}" '
-        f'stroke="{BG}" stroke-width="2.4"/>'
+
+def _circle(rng, x, y, r, fill="none", stroke=1.8):
+    """Continuous curves give a drawn circle, rather than a jagged polygon."""
+    ry, k = r * rng.uniform(0.96, 1.04), 0.5523
+    return _path(
+        f"M{x + r:.2f},{y:.2f} "
+        f"C{x + r:.2f},{y + ry * k:.2f} {x + r * k:.2f},{y + ry:.2f} {x:.2f},{y + ry:.2f} "
+        f"C{x - r * k:.2f},{y + ry:.2f} {x - r:.2f},{y + ry * k:.2f} {x - r:.2f},{y:.2f} "
+        f"C{x - r:.2f},{y - ry * k:.2f} {x - r * k:.2f},{y - ry:.2f} {x:.2f},{y - ry:.2f} "
+        f"C{x + r * k:.2f},{y - ry:.2f} {x + r:.2f},{y - ry * k:.2f} {x + r:.2f},{y:.2f} Z",
+        fill,
+        stroke,
     )
-    return rect + "\n    " + tail + "\n    " + seam_cover + "\n    " + _bubble_text(x + 8, y + 18, w - 16, lines)
 
 
-# ---------- Text utilities ----------
-
-def _wrap(text: str, max_chars: int) -> List[str]:
-    text = re.sub(r"\s+", " ", text).strip()
-    if not text:
-        return [""]
-    return textwrap.wrap(text, width=max_chars, break_long_words=False, break_on_hyphens=False)[:5] or [text[:max_chars]]
+def _label(x, y, text, size=12, anchor="middle"):
+    return _text(x, y, [text], size, anchor, "annotation")
 
 
-def _split_sentences(text: str) -> List[str]:
-    text = re.sub(r"\s+", " ", text).strip()
-    if not text:
-        return []
-    parts = re.split(r"(?<=[.!?…])\s+(?=[A-Z\"'(])", text)
-    return [p.strip() for p in parts if p and p.strip()]
-
-
-def _truncate(s: str, n: int) -> str:
-    if len(s) <= n:
-        return s
-    cut = s[: n - 1].rsplit(" ", 1)[0]
-    return cut + "…"
-
-
-def _split_dialogue(review: str, n_panels: int) -> List[List[str]]:
-    """Return one list of utterances per panel (1 or 2 utterances each)."""
-    sentences = _split_sentences(review) or [review]
-    # collapse very short consecutive sentences
-    merged: List[str] = []
-    for s in sentences:
-        if merged and len(merged[-1]) + len(s) < 60:
-            merged[-1] = merged[-1] + " " + s
-        else:
-            merged.append(s)
-    sentences = merged
-    # pack into panels round-robin so panels stay roughly balanced
-    panels: List[List[str]] = [[] for _ in range(n_panels)]
-    target_chars = max(60, sum(len(s) for s in sentences) // n_panels)
-    pi = 0
-    for s in sentences:
-        s = _truncate(s, 110)
-        if pi >= n_panels:
-            panels[-1].append(s)
-            continue
-        panels[pi].append(s)
-        if sum(len(x) for x in panels[pi]) >= target_chars or len(panels[pi]) >= 2:
-            pi += 1
-    # ensure no empty panels
-    for i, p in enumerate(panels):
-        if not p:
-            panels[i] = [_truncate(sentences[i % len(sentences)], 80) if sentences else ""]
-    return panels
-
-
-# ---------- Scenes ----------
-
-CHARACTERS = ["cueball", "megan", "hairbun", "beret", "hatguy"]
-
-
-@dataclass
-class PanelDraw:
-    body: str
-    bubbles: List[Tuple[Tuple[float, float, float], List[str], Tuple[float, float]]] = field(default_factory=list)
-
-
-def scene_couch_tv(rng: random.Random, panel_x: float, panel_y: float, dialogue: List[str], char_a: str, char_b: str) -> PanelDraw:
-    floor_y = panel_y + PANEL_H - 30
-    couch_x = panel_x + 100
-    couch_y = floor_y - 26
-    body_parts = [
-        prop_floor(rng, panel_x + 10, floor_y, PANEL_W - 20),
-        prop_tv(rng, panel_x + 14, floor_y - 76),
-        prop_couch(rng, couch_x, couch_y),
+def _arrow(rng, points, dashed=False):
+    body = _poly(rng, points, stroke=1.2)
+    if dashed:
+        body = body.replace(
+            'stroke-width="1.2"', 'stroke-width="1.2" stroke-dasharray="4 5"'
+        )
+    x, y = points[-1]
+    px, py = points[-2]
+    a = math.atan2(y - py, x - px)
+    head = [
+        (x - 7 * math.cos(a - 0.45), y - 7 * math.sin(a - 0.45)),
+        (x, y),
+        (x - 7 * math.cos(a + 0.45), y - 7 * math.sin(a + 0.45)),
     ]
-    a = Character(kind=char_a, cx=couch_x + 30, base_y=couch_y + 30, pose="sitting", facing=-1)
-    b = Character(kind=char_b, cx=couch_x + 110, base_y=couch_y + 30, pose="sitting", facing=-1)
-    body_parts += [a.draw(rng), b.draw(rng)]
-    bubbles: List[Tuple[Tuple[float, float, float], List[str], Tuple[float, float]]] = []
-    if dialogue:
-        bubbles.append(_bubble_for(panel_x, panel_y, dialogue[0], a.mouth_xy, side="left"))
-    if len(dialogue) > 1:
-        bubbles.append(_bubble_for(panel_x, panel_y, dialogue[1], b.mouth_xy, side="right"))
-    return PanelDraw("\n    ".join(body_parts), bubbles)
+    return body + _poly(rng, head, stroke=1.2)
 
 
-def scene_cinema(rng: random.Random, panel_x: float, panel_y: float, dialogue: List[str], char_a: str, char_b: str) -> PanelDraw:
-    floor_y = panel_y + PANEL_H - 16
-    screen_y = panel_y + 36
-    screen_h = 80
-    body_parts = [
-        prop_screen(rng, panel_x + 30, screen_y, PANEL_W - 60, screen_h),
+def _person(rng, x, floor=182, pose="stand", hair="bob", facing=1, tilt=0):
+    """Articulated shoulders, elbows and knees make the gesture readable."""
+    sitting = pose in ("sit", "slump")
+    cy, hip = (-69, -28) if sitting else (-99, -42)
+    neck, shoulder = cy + 12, cy + 23
+    lean = 9 if pose in ("slump", "run") else 0
+    out = [
+        _circle(rng, lean, cy, 11.5, PAPER),
+        _poly(rng, [(lean, neck), (lean / 2, hip - 17), (0, hip)]),
     ]
-    # two cinema seats foreground
-    seats_y = floor_y - 8
-    body_parts.append(prop_cinema_seats(rng, panel_x + 40, seats_y, PANEL_W - 80))
-    # two heads peeking above seats
-    head_y = seats_y - 60
-    a = Character(kind=char_a, cx=panel_x + PANEL_W * 0.32, base_y=head_y + 90, pose="sitting", facing=1)
-    b = Character(kind=char_b, cx=panel_x + PANEL_W * 0.68, base_y=head_y + 90, pose="sitting", facing=-1)
-    # only render heads + a bit of body (cinema seat hides legs)
-    body_parts.append(_wobbly_circle(rng, a.cx, a.head_cy, a.head_r))
-    body_parts.append(_wobbly_circle(rng, b.cx, b.head_cy, b.head_r))
-    body_parts += a._draw_hair(rng) + b._draw_hair(rng)
-    bubbles = []
-    if dialogue:
-        bubbles.append(_bubble_for(panel_x, panel_y, dialogue[0], a.mouth_xy, side="left"))
-    if len(dialogue) > 1:
-        bubbles.append(_bubble_for(panel_x, panel_y, dialogue[1], b.mouth_xy, side="right"))
-    return PanelDraw("\n    ".join(body_parts), bubbles)
-
-
-def scene_standing_chat(rng: random.Random, panel_x: float, panel_y: float, dialogue: List[str], char_a: str, char_b: str) -> PanelDraw:
-    floor_y = panel_y + PANEL_H - 24
-    a = Character(kind=char_a, cx=panel_x + PANEL_W * 0.32, base_y=floor_y, pose=rng.choice(["standing", "shrug", "pointing_right"]), facing=1)
-    b = Character(kind=char_b, cx=panel_x + PANEL_W * 0.68, base_y=floor_y, pose=rng.choice(["standing", "shrug", "pointing_left"]), facing=-1)
-    body_parts = [
-        prop_floor(rng, panel_x + 10, floor_y, PANEL_W - 20),
-        a.draw(rng),
-        b.draw(rng),
-    ]
-    bubbles = []
-    if dialogue:
-        bubbles.append(_bubble_for(panel_x, panel_y, dialogue[0], a.mouth_xy, side="left"))
-    if len(dialogue) > 1:
-        bubbles.append(_bubble_for(panel_x, panel_y, dialogue[1], b.mouth_xy, side="right"))
-    return PanelDraw("\n    ".join(body_parts), bubbles)
-
-
-def scene_thinking_alone(rng: random.Random, panel_x: float, panel_y: float, dialogue: List[str], char_a: str, char_b: str) -> PanelDraw:
-    floor_y = panel_y + PANEL_H - 24
-    a = Character(kind=char_a, cx=panel_x + PANEL_W * 0.4, base_y=floor_y, pose="thinking", facing=1)
-    body_parts = [prop_floor(rng, panel_x + 10, floor_y, PANEL_W - 20), a.draw(rng)]
-    text = " ".join(dialogue) if dialogue else ""
-    lines = _wrap(text, 24)
-    # cloud bubble in upper right
-    bw = 200
-    bh = max(16 * len(lines), 16) + 22
-    bx = panel_x + PANEL_W - bw - 14
-    by = panel_y + 14
-    body_parts.append(prop_thought_bubble(rng, bx, by, bw, lines, (a.cx + 10, a.head_cy - 10)))
-    return PanelDraw("\n    ".join(body_parts), [])
-
-
-def scene_excited_with_star(rng: random.Random, panel_x: float, panel_y: float, dialogue: List[str], char_a: str, char_b: str) -> PanelDraw:
-    floor_y = panel_y + PANEL_H - 24
-    a = Character(kind=char_a, cx=panel_x + PANEL_W * 0.45, base_y=floor_y, pose="arms_up", facing=1)
-    body_parts = [
-        prop_floor(rng, panel_x + 10, floor_y, PANEL_W - 20),
-        prop_star(rng, panel_x + PANEL_W * 0.78, panel_y + 80, 18),
-        prop_star(rng, panel_x + PANEL_W * 0.22, panel_y + 60, 12),
-        a.draw(rng),
-    ]
-    bubbles = []
-    if dialogue:
-        bubbles.append(_bubble_for(panel_x, panel_y, dialogue[0], a.mouth_xy, side="left"))
-    return PanelDraw("\n    ".join(body_parts), bubbles)
-
-
-def scene_popcorn_aside(rng: random.Random, panel_x: float, panel_y: float, dialogue: List[str], char_a: str, char_b: str) -> PanelDraw:
-    floor_y = panel_y + PANEL_H - 24
-    a = Character(kind=char_a, cx=panel_x + PANEL_W * 0.32, base_y=floor_y, pose="standing", facing=1)
-    b = Character(kind=char_b, cx=panel_x + PANEL_W * 0.68, base_y=floor_y, pose="pointing_left", facing=-1)
-    body_parts = [
-        prop_floor(rng, panel_x + 10, floor_y, PANEL_W - 20),
-        prop_popcorn(rng, a.cx + 14, floor_y - 36),
-        a.draw(rng),
-        b.draw(rng),
-    ]
-    bubbles = []
-    if dialogue:
-        bubbles.append(_bubble_for(panel_x, panel_y, dialogue[0], a.mouth_xy, side="left"))
-    if len(dialogue) > 1:
-        bubbles.append(_bubble_for(panel_x, panel_y, dialogue[1], b.mouth_xy, side="right"))
-    return PanelDraw("\n    ".join(body_parts), bubbles)
-
-
-def scene_clapperboard(rng: random.Random, panel_x: float, panel_y: float, dialogue: List[str], char_a: str, char_b: str) -> PanelDraw:
-    floor_y = panel_y + PANEL_H - 24
-    a = Character(kind=char_a, cx=panel_x + PANEL_W * 0.66, base_y=floor_y, pose="pointing_left", facing=-1)
-    body_parts = [
-        prop_floor(rng, panel_x + 10, floor_y, PANEL_W - 20),
-        prop_clapper(rng, panel_x + PANEL_W * 0.18, floor_y - 60),
-        a.draw(rng),
-    ]
-    bubbles = []
-    if dialogue:
-        bubbles.append(_bubble_for(panel_x, panel_y, dialogue[0], a.mouth_xy, side="right"))
-    return PanelDraw("\n    ".join(body_parts), bubbles)
-
-
-SCENE_LIBRARY: List[Tuple[str, Callable, float]] = [
-    ("couch_tv", scene_couch_tv, 1.4),
-    ("cinema", scene_cinema, 1.0),
-    ("standing_chat", scene_standing_chat, 1.4),
-    ("thinking", scene_thinking_alone, 0.7),
-    ("excited", scene_excited_with_star, 0.7),
-    ("popcorn", scene_popcorn_aside, 0.8),
-    ("clapper", scene_clapperboard, 0.6),
-]
-
-
-def _bubble_for(panel_x: float, panel_y: float, text: str, mouth: Tuple[float, float], side: str) -> Tuple[Tuple[float, float, float], List[str], Tuple[float, float]]:
-    lines = _wrap(text, 22)
-    bw = min(170, max(110, max(len(line) for line in lines) * 8 + 24))
-    if side == "left":
-        bx = panel_x + 10
+    if hair == "bob":
+        out += [
+            _path(
+                f"M{lean - 11},{cy + 5} C{lean - 18},{cy - 25} {lean + 15},{cy - 24} {lean + 13},{cy + 13} L{lean + 17},{cy + 24}",
+                stroke=2.4,
+            ),
+            _path(f"M{lean - 11},{cy - 3} L{lean - 15},{cy + 23}", stroke=2.4),
+        ]
+    elif hair == "tuft":
+        out.append(
+            _poly(
+                rng,
+                [
+                    (lean - 9, cy - 9),
+                    (lean - 5, cy - 16),
+                    (lean, cy - 11),
+                    (lean + 5, cy - 16),
+                    (lean + 10, cy - 8),
+                ],
+            )
+        )
+    elif hair == "bun":
+        out += [
+            _circle(rng, lean - 10, cy - 11, 5, INK),
+            _path(
+                f"M{lean - 10},{cy - 4} Q{lean - 2},{cy - 21} {lean + 10},{cy - 5}",
+                stroke=2.6,
+            ),
+        ]
+    arms = {
+        "stand": [
+            [(lean, shoulder), (-13, shoulder + 17), (-15, shoulder + 30)],
+            [(lean, shoulder), (13, shoulder + 16), (16, shoulder + 29)],
+        ],
+        "talk": [
+            [(lean, shoulder), (-13, shoulder + 17), (-15, shoulder + 30)],
+            [(lean, shoulder), (18, shoulder + 8), (30, shoulder - 7)],
+        ],
+        "think": [
+            [(lean, shoulder), (-15, shoulder + 18), (8, shoulder + 20)],
+            [(lean, shoulder), (17, shoulder + 10), (10, cy + 9)],
+        ],
+        "shrug": [
+            [(lean, shoulder), (-17, shoulder + 9), (-28, shoulder - 4)],
+            [(lean, shoulder), (17, shoulder + 9), (28, shoulder - 4)],
+        ],
+        "reach": [
+            [(lean, shoulder), (-19, shoulder - 16), (-29, shoulder - 31)],
+            [(lean, shoulder), (18, shoulder - 15), (29, shoulder - 33)],
+        ],
+        "run": [
+            [(lean, shoulder), (-10, shoulder + 13), (-26, shoulder + 4)],
+            [(lean, shoulder), (22, shoulder - 8), (28, shoulder - 22)],
+        ],
+        "sit": [
+            [(lean, shoulder), (-12, shoulder + 19), (10, hip - 5)],
+            [(lean, shoulder), (19, shoulder + 16), (27, hip - 4)],
+        ],
+        "slump": [
+            [(lean, shoulder), (24, shoulder + 14), (28, hip - 5)],
+            [(lean, shoulder), (20, shoulder + 3), (15, cy + 8)],
+        ],
+    }
+    out.extend(_poly(rng, points) for points in arms.get(pose, arms["stand"]))
+    if sitting:
+        legs = [
+            [(0, hip), (26, hip + 2), (30, 0), (38, 0)],
+            [(0, hip), (-10, hip + 15), (-15, 0), (-8, 0)],
+        ]
+    elif pose == "run":
+        legs = [
+            [(0, hip), (-20, hip + 21), (-34, hip + 15)],
+            [(0, hip), (20, hip + 18), (10, 0), (18, 0)],
+        ]
     else:
-        bx = panel_x + PANEL_W - bw - 10
-    by = panel_y + 14
-    return ((bx, by, bw), lines, mouth)
+        legs = [
+            [(0, hip), (-8, hip + 22), (-15, 0), (-9, 0)],
+            [(0, hip), (9, hip + 23), (17, 0), (23, 0)],
+        ]
+    out.extend(_poly(rng, leg) for leg in legs)
+    return f'<g class="character" transform="translate({x} {floor}) rotate({tilt}) scale({facing} 1)">{"".join(out)}</g>'
 
 
-# ---------- Public API ----------
+def _sofa(rng, x=110, y=160, width=138):
+    return "".join(
+        [
+            _path(
+                f"M{x - 5},{y} L{x - 5},{y - 24} Q{x + width / 2},{y - 32} {x + width + 5},{y - 24} L{x + width + 5},{y}",
+                PAPER,
+            ),
+            _poly(
+                rng,
+                [
+                    (x - 12, y - 9),
+                    (x, y - 9),
+                    (x + 3, y + 14),
+                    (x + width - 3, y + 14),
+                    (x + width, y - 9),
+                    (x + width + 12, y - 9),
+                    (x + width + 12, y + 28),
+                    (x - 12, y + 28),
+                ],
+                PAPER,
+                True,
+            ),
+            _line(rng, x + width / 2, y + 14, x + width / 2, y + 27, 1),
+            _line(rng, x - 6, y + 28, x - 6, y + 34),
+            _line(rng, x + width + 6, y + 28, x + width + 6, y + 34),
+        ]
+    )
+
+
+def _rat(rng, x, y):
+    return "".join(
+        [
+            _path(f"M{x - 8},{y + 5} Q{x - 29},{y + 16} {x - 25},{y + 2}", stroke=1.2),
+            _path(
+                f"M{x - 11},{y + 5} Q{x - 12},{y - 9} {x + 4},{y - 5} L{x + 13},{y + 1} L{x + 4},{y + 6} Z",
+                PAPER,
+            ),
+            _circle(rng, x + 1, y - 6, 4, PAPER),
+            _circle(rng, x + 7, y - 1, 0.8, INK, 0.8),
+            _line(rng, x - 4, y + 5, x - 6, y + 9, 1),
+            _line(rng, x + 2, y + 5, x + 4, y + 8, 1),
+        ]
+    )
+
+
+def _scene_for(film, review):
+    subject, words = (film + " " + review).casefold(), review.casefold()
+    if "imitation game" in words and "shutter island" in words:
+        return "remix"
+    # Recognizable film subjects take priority over incidental words in a review.
+    film_themes = [
+        ("duel", r"gladiator|karate|bāhubali"),
+        ("desert", r"dune"),
+        ("voyage", r"odyssey"),
+        ("traps", r"home alone"),
+        ("numbers", r"rain man"),
+        ("grid", r"tron"),
+        ("web", r"spider-man"),
+        ("hotel", r"grand budapest"),
+        ("winter", r"clashing through the snow"),
+        ("feelings", r"the intern|fireflies|manchester"),
+        ("rewatch", r"ratatouille"),
+        (
+            "space",
+            r"martian|interstellar|hail mary|star wars|empire strikes|avatar",
+        ),
+        ("time", r"tenet|50 first dates"),
+        ("theory", r"beautiful mind|angry men|detectives"),
+        ("finance", r"margin call|shopaholic|materialists|devil wears"),
+        ("lab", r"frankenstein|mickey 17|bugonia|big hero|disclosure"),
+        ("magic", r"harry potter|spirited away|wonka"),
+        (
+            "action",
+            r"^f1$|driver|dhurandhar|basterds",
+        ),
+        (
+            "romance",
+            r"pride|prejudice|call me by your name|pretty woman|wuthering|bridget",
+        ),
+    ]
+    for name, pattern in film_themes:
+        if re.search(pattern, film.casefold()):
+            return name
+    themes = [
+        ("rewatch", r"ratatouille|comfort|rewatch|again and again|every.*week"),
+        (
+            "space",
+            r"martian|interstellar|hail mary|star wars|dune|odyssey|space|planet",
+        ),
+        ("time", r"tenet|time travel|beginning|timeline"),
+        (
+            "theory",
+            r"beautiful mind|angry men|detectiv|mystery|plot twist|theor|confus",
+        ),
+        ("journey", r"pather panchali|train|journey|terminal"),
+        (
+            "feelings",
+            r"fireflies|manchester|cried|crying|tears|gut wrench|heartbreak|buried alone",
+        ),
+        (
+            "music",
+            r"la la land|whiplash|soundtrack|music|michael|yesterday|soul|unknown|coco",
+        ),
+        ("action", r"\bf1\b|driver|gladiator|spider-man|karate|action|stunt|fight"),
+        (
+            "romance",
+            r"pride|prejudice|romance|romantic|rom\s?com|yearning|wuthering|bridget",
+        ),
+    ]
+    for name, pattern in themes:
+        if re.search(pattern, subject):
+            return name
+    return (
+        "expectations"
+        if re.search(r"meh|boring|ugly|disappoint|waste|terrible", words)
+        else "cinema"
+    )
+
+
+STAGING = {
+    "rewatch": (55, 145, 113),
+    "journey": (45, 79, 82),
+    "space": (18, 118, 82),
+    "time": (8, 171, 82),
+    "theory": (17, 65, 82),
+    "feelings": (8, 148, 113),
+    "music": (8, 98, 82),
+    "action": (33, 167, 82),
+    "expectations": (10, 121, 82),
+    "romance": (10, 101, 82),
+    "cinema": (17, 92, 82),
+    "finance": (8, 68, 82),
+    "lab": (18, 75, 82),
+    "magic": (8, 92, 82),
+    "duel": (15, 90, 82),
+    "desert": (10, 78, 82),
+    "voyage": (5, 107, 65),
+    "traps": (10, 91, 65),
+    "numbers": (15, 74, 82),
+    "grid": (15, 155, 88),
+    "web": (0, 170, 82),
+    "hotel": (0, 76, 82),
+    "winter": (10, 84, 82),
+    "remix": (15, 58, 82),
+}
+
+
+def _film_scene(rng, name, stage, hair, second):
+    """Subject-specific visual jokes for older films in the archive."""
+    line = lambda *a: _line(rng, *a)
+    poly = lambda points, **kw: _poly(rng, points, **kw)
+    circle = lambda *a, **kw: _circle(rng, *a, **kw)
+    person = lambda x, **kw: _person(rng, x, hair=hair, **kw)
+    out = []
+    if name == "duel":
+        out = [
+            person(90, pose="talk"),
+            _person(rng, 244, pose="talk", hair=second, facing=-1),
+            line(120, 99, 187, 55),
+            line(214, 99, 158, 54),
+            line(119, 93, 128, 108),
+            line(207, 108, 220, 93),
+            _path("M158,48 l6,-10 M175,48 l5,-8 M169,40 v-9", stroke=1),
+            line(30, 189, 310, 189, 0.9),
+            _label(174, 213, "peer review, but louder."),
+        ]
+        for x in [38, 59, 286, 307]:
+            out.append(_path(f"M{x},167 v-18 q7,-7 14,0 v18", stroke=0.8))
+    elif name == "desert":
+        out = [
+            _path("M13,180 Q74,140 158,171 Q240,122 328,177", stroke=1.1),
+            _path("M17,195 Q105,167 183,195 Q258,180 326,195", stroke=0.8),
+            person(78, pose="think" if not stage else "reach"),
+            _path(
+                "M215,168 C180,150 187,102 217,90 C247,75 283,101 282,136 L273,166",
+                PAPER,
+                1.5,
+            ),
+            _path(
+                "M217,90 C187,105 197,151 223,155 C250,160 269,129 253,106 C244,93 228,91 217,90 Z",
+                PAPER,
+                1.3,
+            ),
+            _path(
+                "M218,101 C204,111 205,135 222,142 C240,146 251,127 243,115 C236,105 225,101 218,101 Z",
+                INK,
+                1,
+            ),
+            _arrow(rng, [(299, 92), (285, 106), (268, 116)], True),
+            _label(265, 70, "public transport"),
+            _label(89, 211, "walk without rhythm."),
+        ]
+        for x in range(130, 185, 13):
+            out.append(_path(f"M{x},180 l4,2", stroke=1.1))
+        for x, y in [
+            (213, 101),
+            (201, 115),
+            (206, 137),
+            (223, 150),
+            (247, 137),
+            (254, 117),
+        ]:
+            out.append(line(x, y, 227 + (x - 227) * 0.77, 123 + (y - 123) * 0.77, 0.9))
+    elif name == "voyage":
+        out = [
+            person(107, floor=164, pose="think"),
+            _path("M48,156 Q164,164 296,146 L275,179 Q163,199 69,178 Z", PAPER, 1.5),
+            line(185, 43, 185, 162),
+            _path("M191,49 Q250,79 264,127 Q223,115 191,130 Z", PAPER, 1.2),
+            _path("M185,48 L150,132 L180,130", stroke=1),
+            _arrow(
+                rng,
+                [
+                    (25, 134),
+                    (22, 83),
+                    (48, 58),
+                    (70, 81),
+                    (60, 108),
+                    (38, 100),
+                    (47, 80),
+                ],
+                True,
+            ),
+            _label(77, 37, "one quick trip"),
+            _label(218, 214, "estimated arrival: eventually."),
+        ]
+        for x in [20, 71, 122, 173, 224, 275]:
+            out.append(_path(f"M{x},196 q12,-7 25,0 q12,7 25,0", stroke=0.8))
+    elif name == "traps":
+        out = [
+            _path("M224,187 V51 H308 V187 M231,187 V58 H300 V187", stroke=1.2),
+            circle(290, 123, 2, fill=INK),
+            person(91, floor=164, pose="think" if not stage else "talk"),
+            line(35, 188, 316, 188, 0.9),
+            line(197, 38, 197, 105),
+            poly(
+                [(186, 106), (207, 106), (204, 129), (189, 129)], close=True, fill=PAPER
+            ),
+            _path("M186,108 q10,-10 21,0", stroke=0.9),
+            _arrow(rng, [(190, 143), (170, 167), (146, 177)], True),
+            _label(188, 30, "home security"),
+            _label(200, 212, "installation was the fun part."),
+        ]
+        for x, y in [(134, 180), (150, 182), (171, 181)]:
+            circle_svg = circle(x, y, 3, stroke=1)
+            out.append(circle_svg)
+        out += [
+            poly(
+                [(50, 166), (111, 166), (111, 174), (50, 174)], close=True, fill=PAPER
+            ),
+            line(62, 174, 62, 188),
+            line(100, 174, 100, 188),
+        ]
+    elif name == "numbers":
+        out = [
+            person(74, pose="think"),
+            _person(rng, 290, pose="shrug", hair=second, facing=-1),
+            _path("M118,136 L247,136 L265,165 L106,165 Z", PAPER, 1.2),
+            line(114, 165, 111, 192),
+            line(255, 165, 258, 192),
+            _label(186, 91, "246."),
+            _label(187, 213, "the arithmetic checks out."),
+        ]
+        for i in range(46):
+            x, y = 129 + (i % 10) * 11 + rng.uniform(-3, 3), 143 + (i // 10) * 3
+            out.append(line(x, y, x + rng.uniform(-5, 5), y + 5, 0.65))
+    elif name == "grid":
+        out = [
+            person(155, floor=157, pose="sit"),
+            circle(115, 174, 21, stroke=2),
+            circle(229, 174, 21, stroke=2),
+            poly(
+                [(114, 170), (137, 143), (174, 143), (194, 166), (229, 170)], stroke=2
+            ),
+            _path("M92,172 H20 M92,178 H20 M192,165 l8,-15 l10,1", stroke=1.2),
+            _label(170, 45, "a very expensive screensaver"),
+            _label(259, 209, "no brakes. great music."),
+        ]
+        if stage:
+            bike = "".join(out[:5])
+            out[:5] = [f'<g transform="translate({12 * min(stage, 2)} 0)">{bike}</g>']
+        for y in [192, 198]:
+            out.append(line(12, y, 327, y, 0.6))
+        for x in [22, 79, 136, 193, 250, 307]:
+            out.append(line(170, 184, x, 198, 0.55))
+    elif name == "web":
+        out = [
+            poly(
+                [(14, 215), (14, 158), (61, 158), (61, 215)],
+                close=True,
+                fill=PAPER,
+                stroke=1,
+            ),
+            poly(
+                [(118, 215), (118, 188), (216, 188), (216, 215)],
+                close=True,
+                fill=PAPER,
+                stroke=1,
+            ),
+            poly(
+                [(267, 215), (267, 126), (325, 126), (325, 215)],
+                close=True,
+                fill=PAPER,
+                stroke=1,
+            ),
+            person(170, floor=188, pose="reach"),
+            line(199, 79, 296, 18, 0.8),
+            _label(99, 33, "commuting, improved."),
+        ]
+        for x in [277, 296, 315]:
+            out.append(line(296, 18, x, 83, 0.65))
+        out += [_path("M285,54 Q295,46 305,54 M279,73 Q296,63 314,73", stroke=0.65)]
+        for x in [24, 43, 277, 300]:
+            for y in [170, 191]:
+                out.append(
+                    poly(
+                        [(x, y), (x + 9, y), (x + 9, y + 10), (x, y + 10)],
+                        close=True,
+                        stroke=0.6,
+                    )
+                )
+    elif name == "hotel":
+        out = [
+            poly(
+                [(135, 179), (135, 74), (306, 74), (306, 179)], close=True, stroke=1.1
+            ),
+            _path("M126,74 L153,46 H288 L315,74 Z", PAPER, 1.1),
+            _label(222, 38, "GRAND BUDAPEST"),
+            _path("M204,179 V143 Q221,119 238,143 V179", stroke=1),
+            person(76, pose="talk" if not stage else "shrug"),
+            _path("M60,68 h31 l-4,-9 H66 Z", PAPER, 1),
+            line(25, 190, 323, 190, 0.8),
+            _label(227, 212, "aspect ratio negotiable."),
+        ]
+        for x in [151, 184, 246, 279]:
+            for y in [87, 113, 146]:
+                out.append(
+                    poly(
+                        [(x, y), (x + 13, y), (x + 13, y + 16), (x, y + 16)],
+                        close=True,
+                        stroke=0.8,
+                    )
+                )
+        for x, y in [(99, 164), (114, 173)]:
+            out += [
+                poly(
+                    [(x, y), (x + 21, y), (x + 21, y + 17), (x, y + 17)],
+                    close=True,
+                    fill=PAPER,
+                    stroke=1,
+                ),
+                _path(f"M{x + 6},{y} v-5 h9 v5", stroke=1),
+            ]
+    elif name == "winter":
+        out = [
+            person(84, pose="shrug"),
+            circle(230, 163, 28, fill=PAPER),
+            circle(230, 122, 18, fill=PAPER),
+            _path("M204,106 h51 M213,106 V85 H246 V106", PAPER, 1),
+            circle(224, 119, 1.2, fill=INK),
+            circle(236, 119, 1.2, fill=INK),
+            poly(
+                [(231, 125), (250, 128), (231, 131)], close=True, fill=PAPER, stroke=0.9
+            ),
+            line(206, 147, 188, 136),
+            line(254, 146, 271, 132),
+            poly(
+                [(259, 86), (300, 86), (300, 117), (259, 117)],
+                close=True,
+                fill=PAPER,
+                stroke=1,
+            ),
+            _label(280, 107, "½", size=20),
+            line(280, 117, 272, 137, 1),
+            _path("M17,193 Q66,182 119,193 T221,193 T326,193", stroke=0.8),
+            _label(226, 213, "a cold review."),
+        ]
+        for x, y in [(40, 49), (146, 66), (181, 104), (310, 155), (287, 40)]:
+            out += [line(x - 3, y, x + 3, y, 0.7), line(x, y - 3, x, y + 3, 0.7)]
+    elif name == "remix":
+        out = [
+            person(58, pose="shrug"),
+            poly([(109, 42), (216, 42), (216, 81), (109, 81)], close=True, stroke=1),
+            poly([(230, 42), (331, 42), (331, 81), (230, 81)], close=True, stroke=1),
+            _label(162, 66, "The Imitation Game", size=12),
+            _label(280, 66, "Shutter Island", size=12),
+            _arrow(rng, [(162, 84), (214, 114)]),
+            _arrow(rng, [(280, 84), (245, 114)]),
+            circle(235, 125, 8, fill=PAPER),
+            _path("M209,139 Q218,112 229,138", PAPER, 1),
+            _path("M202,138 H267 L258,164 H216 Z", PAPER, 1.3),
+            line(202, 138, 191, 125),
+            circle(220, 173, 6),
+            circle(254, 173, 6),
+            _label(237, 205, "results may vary."),
+            line(27, 188, 98, 188, 0.8),
+        ]
+    return "".join(out)
+
+
+def _scene(rng, name, stage, hair, second, film):
+    """A 340 × 216 stage. Props and gestures develop between panels."""
+    if name in {
+        "duel",
+        "desert",
+        "voyage",
+        "traps",
+        "numbers",
+        "grid",
+        "web",
+        "hotel",
+        "winter",
+        "remix",
+    }:
+        return _film_scene(rng, name, stage, hair, second)
+    out = []
+    line = lambda *args: _line(rng, *args)
+    poly = lambda pts, **kw: _poly(rng, pts, **kw)
+    circle = lambda *args, **kw: _circle(rng, *args, **kw)
+    person = lambda x, **kw: _person(rng, x, hair=hair, **kw)
+    if name == "rewatch":
+        out += [
+            _sofa(rng),
+            poly([(30, 103), (91, 105), (91, 150), (30, 148)], close=True),
+            line(60, 150, 60, 169),
+            line(43, 169, 78, 169),
+            _rat(rng, 62, 130)
+            if "ratatouille" in film.casefold()
+            else _path("M43,136 Q60,111 80,132", stroke=1.2),
+            person(145, pose="sit", facing=-1),
+            _person(rng, 217, pose="slump" if stage else "sit", hair=second, facing=-1),
+            _arrow(rng, [(279, 157), (298, 135), (288, 106), (259, 101)], True),
+            _label(291, 85, "repeat."),
+            line(24, 194, 305, 194, 0.9),
+        ]
+        for i in range(2 + min(stage, 4) * 2):
+            out.append(
+                poly(
+                    [
+                        (265 + i * 2, 182 - i * 4),
+                        (285 + i * 2, 181 - i * 4),
+                        (285 + i * 2, 185 - i * 4),
+                        (265 + i * 2, 186 - i * 4),
+                    ],
+                    close=True,
+                    fill=PAPER,
+                    stroke=1,
+                )
+            )
+        if "ratatouille" in film.casefold():
+            # The comfort film has quietly become a weekly therapy appointment.
+            out = [
+                _sofa(rng, x=155, width=136),
+                person(207, pose="sit", facing=-1),
+                poly(
+                    [(49, 145), (111, 145), (111, 152), (49, 152)],
+                    close=True,
+                    fill=PAPER,
+                ),
+                line(58, 152, 54, 191),
+                line(103, 152, 108, 191),
+                _rat(rng, 78, 135),
+                _path(
+                    "M70,128 v-9 q-7,-10 1,-12 q5,-10 11,-2 q12,-2 10,9 l-5,3 v11 Z",
+                    PAPER,
+                    1,
+                ),
+                poly(
+                    [(100, 134), (115, 128), (122, 142), (107, 148)],
+                    close=True,
+                    fill=PAPER,
+                    stroke=1,
+                ),
+                _label(88, 84, "same time next week?"),
+                _arrow(rng, [(300, 143), (314, 116), (298, 97), (272, 97)], True),
+                line(29, 195, 323, 195, 0.8),
+                _label(203, 212, "emotional support rat."),
+            ]
+    elif name == "space":
+        out += [
+            _path("M20,182 Q171,150 322,183", stroke=1.2),
+            circle(255, 72, 38, fill=PAPER, stroke=1.3),
+            _path("M221,60 Q253,69 286,56 M223,83 Q251,95 287,78", stroke=0.8),
+            person(118, pose="reach" if stage else "think"),
+            circle(118, 83, 19, stroke=1),
+            poly(
+                [(88, 116), (100, 114), (101, 148), (88, 151)], close=True, fill=PAPER
+            ),
+            _arrow(rng, [(152, 148), (178, 122), (204, 121)], True),
+            _label(185, 111, "home?"),
+            _label(250, 201, "a reasonable distance"),
+        ]
+        for sx, sy in [(47, 72), (185, 38), (313, 115), (77, 38), (315, 38)]:
+            out += [
+                line(sx - 3, sy, sx + 3, sy, 0.8),
+                line(sx, sy - 3, sx, sy + 3, 0.8),
+            ]
+        for i in range(3 + min(stage, 5)):
+            out.append(_path(f"M{153 + i * 13},{175 + i % 2 * 3} l4,1", stroke=1.6))
+    elif name == "time":
+        out += [
+            person(171, pose="think" if not stage else "shrug"),
+            _arrow(rng, [(40, 84), (105, 59), (171, 48), (251, 60), (291, 88)]),
+            _arrow(rng, [(294, 111), (258, 133), (222, 137)], True),
+            _arrow(rng, [(116, 137), (79, 131), (42, 108)], True),
+            _label(170, 28, "chronology, allegedly"),
+            _label(47, 105, "end"),
+            _label(288, 105, "start"),
+            line(118, 187, 216, 187, 0.9),
+        ]
+        if stage:
+            out.append(
+                _arrow(
+                    rng,
+                    [
+                        (155, 150),
+                        (143, 130),
+                        (153, 106),
+                        (183, 102),
+                        (198, 122),
+                        (183, 145),
+                    ],
+                    True,
+                )
+            )
+    elif name == "theory":
+        out += [
+            poly([(106, 37), (308, 40), (307, 146), (105, 144)], close=True),
+            line(128, 146, 120, 185),
+            line(286, 146, 295, 185),
+            person(65, pose="think" if not stage else "talk"),
+            _label(207, 61, "working theory"),
+        ]
+        nodes = [(135, 88), (194, 81), (271, 93), (162, 119), (235, 125)]
+        for i, (x, y) in enumerate(nodes):
+            out.append(circle(x, y, 7, stroke=1))
+            for nx, ny in nodes[i + 1 : i + 2 + min(stage, 2)]:
+                out.append(line(x + 7, y, nx - 7, ny, 0.8))
+        out += [
+            _label(
+                237, 169, "seems perfectly clear." if not stage else "okay. new theory."
+            ),
+            line(30, 188, 313, 188, 0.8),
+        ]
+    elif name == "journey":
+        out += [
+            line(12, 183, 326, 183, 1.1),
+            line(12, 193, 326, 193, 0.7),
+            _path("M13,112 Q39,80 65,110 Q90,81 116,110", stroke=0.8),
+            poly([(170, 125), (170, 73), (307, 73), (314, 126)], close=True),
+            line(170, 112, 312, 112, 1),
+            circle(192, 132, 10),
+            circle(290, 132, 10),
+        ]
+        for x in [183, 218, 253, 288]:
+            out.append(
+                poly(
+                    [(x, 84), (x + 17, 84), (x + 17, 103), (x, 103)],
+                    close=True,
+                    stroke=1,
+                )
+            )
+        out += [
+            person(79, pose="stand" if not stage else "talk"),
+            _person(rng, 128, hair=second, facing=-1),
+            _label(244, 160, "somewhere, eventually."),
+        ]
+        for x in range(20, 325, 19):
+            out.append(line(x, 193, x - 4, 200, 0.7))
+    elif name == "feelings":
+        out += [
+            line(79, 157, 212, 157),
+            line(79, 165, 212, 165),
+            line(87, 145, 204, 145),
+            line(89, 134, 203, 134),
+            line(90, 165, 87, 189),
+            line(202, 165, 207, 189),
+            person(148, pose="slump", floor=184),
+            _path(
+                "M268,187 Q264,124 279,63 M270,120 L245,95 M273,99 L299,79", stroke=2.3
+            ),
+            _path("M244,95 Q225,63 254,45 Q276,24 302,48 Q328,55 314,79", stroke=1),
+            poly([(48, 168), (72, 168), (72, 187), (48, 187)], close=True),
+            _path("M56,169 l-3,-11 l10,4 l5,-8 l-2,14", PAPER, 1),
+            line(22, 190, 324, 190, 0.8),
+            _label(89, 212, "emotional baggage goes here."),
+        ]
+        for i in range(min(stage, 4) + 1):
+            x = 222 + i * 12
+            out.append(
+                poly(
+                    [(x, 183), (x + 4, 178), (x + 10, 185), (x + 6, 189), (x - 2, 188)],
+                    stroke=0.8,
+                )
+            )
+    elif name == "music":
+        out += [
+            circle(223, 112, 58, fill=INK),
+            circle(223, 112, 19, fill=PAPER, stroke=1),
+            circle(223, 112, 3, fill=INK),
+            person(98, pose="run" if stage else "reach", tilt=-9),
+            line(40, 188, 303, 188, 0.9),
+            _label(227, 202, "the soundtrack understood."),
+        ]
+        for x, y in [(44, 71), (143, 44), (308, 95)]:
+            out += [
+                _path(f"M{x},{y} v-18 l11,-3 v17 M{x},{y - 17} l11,-3", stroke=1.3),
+                circle(x - 3, y + 1, 3, fill=INK, stroke=0.6),
+                circle(x + 8, y - 2, 3, fill=INK, stroke=0.6),
+            ]
+        for r in [31, 47]:
+            out.append(
+                _path(
+                    f"M{223 + r},112 A{r},{r} 0 0 0 223,{112 - r}",
+                    stroke=0.6,
+                    extra=f'stroke="{PAPER}"',
+                )
+            )
+    elif name == "action":
+        out += [
+            person(166, pose="sit", floor=157),
+            _path(
+                "M89,167 L108,145 L131,145 L140,165 L193,163 L210,143 L236,148 L260,170 L275,173 L275,182 L87,182 Z",
+                PAPER,
+            ),
+            circle(120, 181, 15, fill=PAPER),
+            circle(244, 181, 15, fill=PAPER),
+            circle(120, 181, 5),
+            circle(244, 181, 5),
+            line(92, 153, 78, 149),
+            line(77, 143, 78, 161),
+            _arrow(rng, [(218, 166), (254, 153), (289, 124)]),
+            _label(258, 106, "physics (optional)"),
+            line(27, 198, 318, 198, 0.9),
+        ]
+        for x, y in [(64, 113), (80, 143), (58, 167)]:
+            out.append(line(x, y, x + 31, y - 4, 0.9))
+        if stage:
+            out += [
+                _path("M268,186 l8,-16 l8,17 l-16,0 Z", PAPER, 1),
+                _label(278, 207, "minor obstacle"),
+            ]
+    elif name == "finance":
+        out += [
+            _arrow(rng, [(131, 165), (131, 48)]),
+            _arrow(rng, [(131, 165), (310, 165)]),
+            _label(211, 37, "a perfectly sound investment"),
+            poly(
+                [
+                    (143, 139),
+                    (172, 119),
+                    (197, 123),
+                    (226, 83),
+                    (249, 104),
+                    (268, 62),
+                    (290, 154),
+                ],
+                stroke=1.3,
+            ),
+            _label(292, 180, "oops."),
+            person(68, pose="think" if not stage else "shrug"),
+            line(23, 190, 316, 190, 0.8),
+        ]
+        for x, y in [(173, 180), (201, 183), (229, 181)]:
+            out += [
+                poly(
+                    [(x, y), (x + 19, y), (x + 19, y + 15), (x, y + 15)],
+                    close=True,
+                    fill=PAPER,
+                    stroke=1,
+                ),
+                _path(f"M{x + 5},{y} v-7 q5,-6 10,0 v7", stroke=1),
+            ]
+    elif name == "lab":
+        out += [
+            person(75, pose="think" if not stage else "shrug"),
+            poly(
+                [(145, 156), (311, 156), (311, 164), (145, 164)], close=True, fill=PAPER
+            ),
+            line(155, 164, 150, 192),
+            line(299, 164, 304, 192),
+            _path(
+                "M214,74 l-4,35 l-30,36 q-4,10 8,10 h67 q11,0 5,-10 l-29,-36 l-4,-35 Z",
+                PAPER,
+                1.5,
+            ),
+            _path(
+                "M199,129 q21,9 47,0 l13,19 q3,6 -6,6 h-64 q-8,0 -4,-6 Z", stroke=0.9
+            ),
+            circle(219, 140, 4, stroke=1),
+            circle(231, 120, 3, stroke=1),
+            circle(216, 98, 2, stroke=1),
+            _label(223, 42, "what could possibly go wrong?"),
+            line(30, 194, 320, 194, 0.8),
+        ]
+        if stage:
+            out += [
+                _path("M274,65 l-9,17 l12,-3 l-6,17", stroke=1),
+                _label(294, 111, "ah."),
+            ]
+    elif name == "magic":
+        out += [
+            person(92, pose="talk" if not stage else "reach"),
+            _path("M205,185 V67 Q240,30 278,67 V185 Z", PAPER, 1.5),
+            _path("M213,181 V72 Q241,43 270,72 V181", stroke=0.8),
+            _path("M225,155 l10,-19 l10,14 l13,-30 l12,35 Z", stroke=1),
+            _label(240, 207, "disbelief: suspended"),
+            line(36, 187, 312, 187, 0.8),
+        ]
+        for x, y in [(168, 92), (298, 80), (186, 43), (296, 143)]:
+            out += [line(x - 4, y, x + 4, y, 1), line(x, y - 4, x, y + 4, 1)]
+    elif name == "expectations":
+        out += [
+            _arrow(rng, [(31, 184), (31, 35)]),
+            _arrow(rng, [(31, 184), (312, 184)]),
+            _label(94, 30, "expectations"),
+            _label(292, 203, "runtime"),
+            poly(
+                [(47, 59), (120, 60), (179, 62), (203, 104), (243, 154), (300, 173)],
+                stroke=1.4,
+            ),
+            person(121, pose="shrug" if stage else "think", floor=178),
+            _label(272, 147, "oh."),
+        ]
+    elif name == "romance":
+        out += [
+            person(101, pose="talk" if not stage else "reach"),
+            _person(rng, 252, pose="think", hair=second, facing=-1),
+            _path("M172,91 C137,69 151,48 170,64 C189,43 212,64 172,91 Z", PAPER, 1.4),
+            _arrow(rng, [(170, 104), (170, 133), (206, 149)], True),
+            _label(172, 32, "a very normal reaction"),
+            line(43, 188, 300, 188, 0.8),
+        ]
+        if stage:
+            out.append(
+                _path(
+                    "M172,91 C94,42 134,7 170,47 C205,5 254,47 172,91 Z",
+                    stroke=0.8,
+                    extra='stroke-dasharray="3 5"',
+                )
+            )
+    else:
+        out += [
+            poly([(251, 45), (308, 45), (308, 188), (251, 188)], close=True),
+            poly(
+                [(258, 51), (300, 51), (300, 180), (258, 180)], close=True, stroke=0.8
+            ),
+            _label(280, 37, "EXIT"),
+            circle(294, 120, 2, fill=INK, stroke=1),
+            person(92, pose="talk" if not stage else "shrug"),
+            _person(
+                rng, 196, pose="think" if not stage else "stand", hair=second, facing=-1
+            ),
+            line(31, 190, 317, 190, 0.8),
+            _label(153, 212, "after the credits."),
+        ]
+    return "".join(out)
+
+
+def _beats(review):
+    """Each word appears in exactly one beat; short reviews get one panel."""
+    chunks, current = [], []
+    for word in review.split():
+        current.append(word)
+        count = len(" ".join(current))
+        if count >= 130 and (re.search(r"[.!?…]$", word) or count >= 210):
+            chunks.append(" ".join(current))
+            current = []
+    if current:
+        if chunks and len(" ".join(current)) < 55:
+            chunks[-1] += " " + " ".join(current)
+        else:
+            chunks.append(" ".join(current))
+    return chunks or [""]
+
 
 def render_comic(
     *,
@@ -612,112 +991,94 @@ def render_comic(
     year: str,
     rating_stars: str,
     review_text: str,
-) -> Tuple[str, str]:
+    stacked: bool = False,
+) -> tuple[str, str]:
     rng = random.Random(comic_id * 9973 + 17)
-
-    # decide panel count based on review length
-    sentences = _split_sentences(review_text) or [review_text]
-    if len(sentences) <= 1 and len(review_text) < 80:
-        n_panels = 1
-    elif len(sentences) <= 3:
-        n_panels = 2
-    else:
-        n_panels = 3
-    n_panels = max(1, min(3, n_panels))
-
-    dialogue_per_panel = _split_dialogue(review_text, n_panels)
-
-    # pick scene per panel (bias: panel 0 sets scene; panels 1-2 vary)
-    weights = [w for _, _, w in SCENE_LIBRARY]
-    total = sum(weights)
-    scenes_picked: List[Tuple[str, Callable]] = []
-    for _ in range(n_panels):
-        roll = rng.uniform(0, total)
-        acc = 0.0
-        for name, fn, w in SCENE_LIBRARY:
-            acc += w
-            if roll <= acc:
-                scenes_picked.append((name, fn))
-                break
-
-    # cast: two distinct characters, stable per comic
-    cast = rng.sample(CHARACTERS, 2)
-    char_a, char_b = cast[0], cast[1]
-
-    # layout
-    width = PANEL_W * n_panels + GUTTER * (n_panels - 1) + PADDING * 2
-    height = PANEL_H + PADDING * 2 + HEADER_H
-
-    # header
-    rating_part = f" {html.escape(rating_stars)}" if rating_stars else ""
-    year_part = f" ({year})" if year else ""
-    header = (
-        f'<text x="{width / 2:.1f}" y="{PADDING + 18}" text-anchor="middle" '
-        f'font-family="Comic Neue, Comic Sans MS, cursive" font-size="16" font-weight="700" fill="black">'
-        f'#{comic_id:03d} — {html.escape(film)}{year_part}{rating_part}</text>'
+    scene = _scene_for(film, review_text)
+    beats = _beats(review_text)
+    columns = 1 if stacked or len(beats) == 1 else 2
+    width = 376 if stacked else 760
+    padding, gutter = 18, 16
+    panel_w = (width - 2 * padding - gutter * (columns - 1)) / columns
+    art_scale = min(1.45, (panel_w - 12) / 340)
+    cast = rng.sample(["bob", "tuft", "bun", "plain"], 2)
+    heading_lines = _wrap(
+        f"#{comic_id:03d} / {film}" + (f" ({year})" if year else ""), width - 50, 19
     )
-
-    panel_blocks: List[str] = []
-    for i in range(n_panels):
-        px = PADDING + i * (PANEL_W + GUTTER)
-        py = PADDING + HEADER_H
-        scene_name, scene_fn = scenes_picked[i]
-        # alternate which character "leads" so dialogue feels back-and-forth
-        if i % 2 == 0:
-            cA, cB = char_a, char_b
-        else:
-            cA, cB = char_b, char_a
-        drawn = scene_fn(rng, px, py, dialogue_per_panel[i], cA, cB)
-        # frame
-        frame = _polyline(
-            rng,
-            [(px, py), (px + PANEL_W, py), (px + PANEL_W, py + PANEL_H), (px, py + PANEL_H)],
-            close=True,
+    header_h = 25 + len(heading_lines) * 24 + (23 if rating_stars else 0)
+    blocks, y = [], header_h
+    for row in range(0, len(beats), columns):
+        row_beats = beats[row : row + columns]
+        lines = [_wrap(beat, panel_w - 48) for beat in row_beats]
+        crop_top, speaker_x, head_y = STAGING[scene]
+        speech_h = max(len(part) for part in lines) * 24 + 22
+        panel_h = speech_h + (216 - crop_top) * art_scale + 24
+        for col, part in enumerate(lines):
+            index = row + col
+            x = padding + col * (panel_w + gutter)
+            frame = _poly(
+                rng,
+                [
+                    (x, y),
+                    (x + panel_w, y),
+                    (x + panel_w, y + panel_h),
+                    (x, y + panel_h),
+                ],
+                close=True,
+                stroke=1.15,
+            )
+            text = _text(x + 24, y + 31, part, css="review", line_height=24)
+            art_x, art_y = (
+                x + (panel_w - 340 * art_scale) / 2,
+                y + speech_h - crop_top * art_scale,
+            )
+            art = _scene(rng, scene, index, *cast, film)
+            if scene == "rewatch" and "ratatouille" in film.casefold():
+                speaker_x = 207
+            pointer_x, pointer_y = (
+                art_x + speaker_x * art_scale,
+                art_y + (head_y - 22) * art_scale,
+            )
+            pointer = _path(
+                f"M{pointer_x - 12:.1f},{pointer_y - 20:.1f} q5,9 9,15", stroke=1.1
+            )
+            blocks.append(
+                f'<g class="panel" data-scene="{scene}">{frame}{text}{pointer}'
+                f'<g transform="translate({art_x:.2f} {art_y:.2f}) scale({art_scale:.4f})">{art}</g></g>'
+            )
+        y += panel_h + gutter
+    height = math.ceil(y + 10)
+    font_data, _ = _font()
+    source = html.escape(
+        json.dumps(
+            {"review_text": review_text, "renderer_version": 3}, ensure_ascii=False
         )
-        # bubbles drawn last so they layer above figures
-        bubble_svg = []
-        for (bx, by, bw), lines, mouth in drawn.bubbles:
-            bubble_svg.append(speech_bubble(rng, bx, by, bw, lines, mouth))
-        panel_blocks.append(
-            f'<g class="panel">\n    {frame}\n    {drawn.body}\n    '
-            + "\n    ".join(bubble_svg)
-            + "\n  </g>"
-        )
-
-    # alt-text: most punchy sentence
-    alt_candidates = [s for s in _split_sentences(review_text) if 0 < len(s) <= 140]
-    alt = max(alt_candidates, key=len) if alt_candidates else (sentences[0] if sentences else title)
-    alt = alt.strip()
-    if len(alt) > 200:
-        alt = _truncate(alt, 200)
-
-    grain_seed = comic_id % 9 + 1
-    fiber_seed = (comic_id * 3) % 11 + 1
-    defs = (
-        f'<defs>'
-        f'<filter id="fibers" x="0%" y="0%" width="100%" height="100%">'
-        f'<feTurbulence type="fractalNoise" baseFrequency="0.04 0.7" numOctaves="2" '
-        f'stitchTiles="stitch" seed="{fiber_seed}"/>'
-        f'<feColorMatrix values="0 0 0 0 0.38  0 0 0 0 0.26  0 0 0 0 0.13  0 0 0 -0.7 0.28"/>'
-        f'</filter>'
-        f'<filter id="grain" x="0%" y="0%" width="100%" height="100%">'
-        f'<feTurbulence type="fractalNoise" baseFrequency="0.65" numOctaves="3" '
-        f'stitchTiles="stitch" seed="{grain_seed}"/>'
-        f'<feColorMatrix values="0 0 0 0 0.42  0 0 0 0 0.30  0 0 0 0 0.16  0 0 0 -1.1 0.5"/>'
-        f'</filter>'
-        f'</defs>'
     )
-
+    description = html.escape(review_text).replace("\r", "&#13;").replace("\n", "&#10;")
+    heading = _text(padding + 4, 28, heading_lines, size=19, line_height=24)
+    if rating_stars:
+        heading += _text(
+            padding + 4,
+            28 + len(heading_lines) * 24,
+            [rating_stars],
+            size=15,
+            css="rating",
+        )
     svg = (
         f'<?xml version="1.0" encoding="UTF-8"?>\n'
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
-        f'width="{width}" height="{height}" role="img" aria-label="{html.escape(title)}">\n'
-        f'  {defs}\n'
-        f'  <rect width="100%" height="100%" fill="{BG}"/>\n'
-        f'  <rect width="100%" height="100%" filter="url(#fibers)" opacity="0.55"/>\n'
-        f'  <rect width="100%" height="100%" filter="url(#grain)" opacity="0.85"/>\n'
-        f'  {header}\n  '
-        + "\n  ".join(panel_blocks)
-        + "\n</svg>\n"
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+        f'role="img" aria-labelledby="comic-title comic-description">'
+        f'<title id="comic-title">{html.escape(title)}</title>'
+        f'<desc id="comic-description">{description}</desc><metadata>{source}</metadata>'
+        f'<defs><style>@font-face{{font-family:Patrick;src:url(data:font/woff2;base64,{font_data}) format("woff2")}}'
+        f"text{{font-family:Patrick,cursive;fill:{INK};stroke:none}} .annotation{{fill:#615c54}} .rating{{fill:#746b58}}</style></defs>"
+        f'<rect width="100%" height="100%" fill="{PAPER}"/>'
+        f'<g stroke="{INK}" stroke-linecap="round" stroke-linejoin="round">{heading}{"".join(blocks)}</g></svg>\n'
+    )
+    sentences = re.split(r"(?<=[.!?…])\s+", review_text.strip())
+    alt = max(
+        (s for s in sentences if 0 < len(s) <= 200),
+        key=len,
+        default=review_text[:200] or title,
     )
     return svg, alt

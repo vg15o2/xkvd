@@ -133,6 +133,11 @@ def write_comic(item: Dict, comic_id: int) -> None:
 
     svg_path = SVG_DIR / f"{comic_id:03d}.svg"
     svg_path.write_text(svg, encoding="utf-8")
+    mobile_svg, _ = render_comic(
+        comic_id=comic_id, title=title, film=item["film"], year=item["year"],
+        rating_stars=rating_stars, review_text=item["review_text"], stacked=True,
+    )
+    (SVG_DIR / f"{comic_id:03d}-mobile.svg").write_text(mobile_svg, encoding="utf-8")
 
     slug = f"{comic_id:03d}-{slugify(item['film'])}"
     md_path = COMICS_DIR / f"{slug}.md"
@@ -166,6 +171,60 @@ def write_comic(item: Dict, comic_id: int) -> None:
     md_path.write_text("\n".join(fm_lines) + "\n", encoding="utf-8")
 
 
+def _saved_review(svg_path: Path) -> str:
+    """Use lossless source when available; migrate visible legacy dialogue otherwise."""
+    ns = {"s": "http://www.w3.org/2000/svg"}
+    root = ET.parse(svg_path).getroot()
+    metadata = root.find("s:metadata", ns)
+    if metadata is not None and metadata.text:
+        return json.loads(metadata.text)["review_text"]
+    # Old SVGs stored no review source. Keep the displayed wording, joining wrapped
+    # lines and removing only repeated/prefix-truncated versions of the same speech.
+    dialogue = []
+    for node in root.findall(".//s:text", ns):
+        spans = node.findall("s:tspan", ns)
+        if spans:
+            text = " ".join((span.text or "") for span in spans).strip()
+            if text:
+                dialogue.append(text)
+    unique = []
+    for text in dialogue:
+        prefix = text.rstrip("…").rstrip()
+        if any(prefix in previous for previous in unique):
+            continue
+        replaced = [i for i, previous in enumerate(unique) if text.startswith(previous.rstrip("…").rstrip())]
+        if replaced:
+            unique[replaced[0]] = text
+        else:
+            unique.append(text)
+    return " ".join(unique)
+
+
+def redraw_archive() -> int:
+    """Redraw in place, without fetching, renumbering or rewriting Jekyll metadata."""
+    count = 0
+    for document in sorted(COMICS_DIR.glob("*.md")):
+        fields = {}
+        for line in document.read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.partition(": ")
+            if separator:
+                # Existing front matter uses double quotes and escaped quote marks.
+                fields[key] = value[1:-1].replace('\\"', '"') if value.startswith('"') else value
+        comic_id = int(fields["id"])
+        svg_path = SVG_DIR / f"{comic_id:03d}.svg"
+        review = _saved_review(svg_path)
+        for stacked, suffix in [(False, ""), (True, "-mobile")]:
+            svg, _ = render_comic(
+                comic_id=comic_id, title=fields["title"], film=fields["film"],
+                year=fields.get("year", ""), rating_stars=fields.get("rating", ""),
+                review_text=review, stacked=stacked,
+            )
+            (SVG_DIR / f"{comic_id:03d}{suffix}.svg").write_text(svg, encoding="utf-8")
+        count += 1
+    print(f"Redrew {count} comic(s), with desktop and mobile artwork. IDs and links preserved.")
+    return count
+
+
 def _force_utf8_stdout() -> None:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
@@ -178,7 +237,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--user", help="Letterboxd username", default=None)
     parser.add_argument("--force", action="store_true", help="Regenerate every comic, ignoring state.")
+    parser.add_argument("--redraw", action="store_true", help="Redraw the saved archive offline, preserving IDs and links.")
     args = parser.parse_args()
+
+    if args.redraw:
+        redraw_archive()
+        return 0
 
     username = args.user
     if not username:
